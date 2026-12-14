@@ -11,7 +11,7 @@ function oc_ingress_unmanaged_privileged_reset() {
 function oc_ingress_managed() {
   oc patch clusterversions/version --type=json --patch='[{"op":"add","path":"/spec/overrides","value":[{"kind":"Deployment","group":"apps/v1","name":"ingress-operator","namespace":"openshift-ingress-operator","unmanaged":false}]}]'
   oc_scale_cvo 1
-  oc_ingress_scale_ingress_operator 1
+  oc_ingress_scale_operator 1
   oc scale --replicas 2 -n openshift-ingress-operator ingresscontroller/default
 }
 
@@ -27,10 +27,10 @@ function oc_ingress_unprivileged() {
 
 function oc_ingress_unmanaged() {
   oc_scale_cvo 0
-  oc_ingress_scale_ingress_operator 0
+  oc_ingress_scale_operator 0
 
   oc patch clusterversions/version --type=json --patch='[{"op":"add","path":"/spec/overrides","value":[{"kind":"Deployment","group":"apps/v1","name":"ingress-operator","namespace":"openshift-ingress-operator","unmanaged":true}]}]'
-  oc_ingress_scale_ingress_operator 0
+  oc_ingress_scale_operator 0
 }
 
 function oc_ingress_privileged() {
@@ -67,7 +67,7 @@ function oc_ingress_scale_router() {
   oc -n openshift-ingress-operator patch ingresscontroller/$1 --type=merge --patch='{"spec":{"replicas":'${2}'}}'
 }
 
-function oc_ingress_scale_ingress_operator() {
+function oc_ingress_scale_operator() {
   if [[ $1 = "" ]]; then
     echo "ERROR: You need to provide a scale #"
     return 1
@@ -153,7 +153,10 @@ function oc_ingress_get_ingresscontrollers() {
 }
 
 function oc_ingress_logs_operator() {
-  oc logs -n openshift-ingress-operator -l name=ingress-operator
+  #oc logs -n openshift-ingress-operator -l name=ingress-operator $@
+  
+  local pod=$(oc get pod -n openshift-ingress-operator -l name=ingress-operator -o name | head -1)
+  oc logs -n openshift-ingress-operator "$pod" "$@"
 }
 
 function oc_ingress_watch_ingresscontroller_progressing() {
@@ -208,7 +211,7 @@ function oc_ingress_edit_router_deployment() {
   oc edit -n openshift-ingress deployments/router-${IC}
 }
 
-function oc_ingress_edit_ingress_operator_deployment() {
+function oc_ingress_edit_operator_deployment() {
   oc edit deployment -n openshift-ingress-operator ingress-operator
 }
 
@@ -390,7 +393,7 @@ function oc_ingress_rollout_router() {
   oc rollout restart deployment -n openshift-ingress router-${router}
 }
 
-function oc_ingress_rollout_ingressoperator() {
+function oc_ingress_rollout_operator() {
   oc rollout restart deployment -n openshift-ingress-operator ingress-operator
 }
 
@@ -421,6 +424,10 @@ function oc_ingress_gwapi_logs() {
   oc logs -f $(oc get -n gwapi pod --no-headers | grep "gateway-" | awk '{print $1}') -n gwapi
 }
 
+function oc_ingress_get_gwapi_crd_metadata() {
+  oc get crd gatewayclasses.gateway.networking.k8s.io -o json | jq -r '.metadata | {labels, annotations}'
+}
+
 function oc_ingress_domain() {
   oc get ingresses.config/cluster -o jsonpath={.spec.domain}
   echo
@@ -442,7 +449,7 @@ function oc_ingress_get_svc() {
   oc get svc -n openshift-ingress $@
 }
 
-function oc_ingress_patch_ingress_operator_local_binary() {
+function oc_ingress_patch_operator_local_binary() {
   #image=$(oc 
   podman pull --authfile /home/gspence/.secrets/pull-secret.txt 
 }
@@ -912,24 +919,48 @@ function oc_ingress_disable_dcm() {
   oc -n openshift-ingress-operator patch ingresscontroller/$1 --type=merge --patch='{"spec":{"unsupportedConfigOverrides":{"dynamicConfigManager":null}}}'
 }
 
+function oc_ingress_download_enable_gwapi_experimental_crds() {
+  version="${1:-v1.3.0}"
+
+  # Remove 'v' prefix if present for consistency
+  version_clean="${version#v}"
+
+  echo "Downloading Gateway API experimental CRDs version ${version_clean}..."
+
+  # Download experimental CRDs bundle
+  curl -sL "https://github.com/kubernetes-sigs/gateway-api/releases/download/v${version_clean}/experimental-install.yaml" | oc apply -f -
+
+  if [[ $? -eq 0 ]]; then
+    echo "Successfully installed Gateway API experimental CRDs version ${version_clean}"
+  else
+    echo "ERROR: Failed to install Gateway API experimental CRDs"
+    return 1
+  fi
+
+  # Wait for CRDs to be established
+  echo "Waiting for Gateway API CRDs to be established..."
+  until oc get crd gatewayclasses.gateway.networking.k8s.io >/dev/null 2>&1; do
+    echo "Waiting for GatewayClass CRD to be available..."
+    sleep 2
+  done
+  echo "Gateway API experimental CRDs are now available."
+}
+
 function oc_ingress_enable_gatewayapi() {
-  # Enable feature gate
-  oc patch featuregates/cluster --type=merge --patch='{"spec":{"featureSet":"CustomNoUpgrade","customNoUpgrade":{"enabled":["GatewayAPI"]}}}'
-  
   until oc get crd gatewayclasses.gateway.networking.k8s.io >/dev/null 2>&1; do
     echo "Waiting for GatewayClass CRD to be installed..."
     sleep 2
   done
   echo "GatewayClass CRD is now available."
 
-  # Create GatewayClass to install Istio
+  # Create GatewayClass
   oc create -f -<<'EOF'
-    apiVersion: gateway.networking.k8s.io/v1beta1
+    apiVersion: gateway.networking.k8s.io/v1
     kind: GatewayClass
     metadata:
       name: openshift-default
     spec:
-      controllerName: openshift.io/gateway-controller
+      controllerName: openshift.io/gateway-controller/v1
 EOF
 }
 
@@ -1062,12 +1093,29 @@ function oc_ccm_patch_aws_ccm {
     echo "ERROR: You need to provide an image"
     return 1
   fi
+
+  echo "Scaling down CVO..."
   oc scale --replicas 0 -n openshift-cluster-version deployments/cluster-version-operator
-  
-  oc patch -n openshift-cloud-controller-manager deployment/aws-cloud-controller-manager --type=strategic --patch='{"spec":{"template":{"spec":{"containers":[{"name":"cloud-controller-manager","image":"'${1}'","imagePullPolicy":"Always"}]}}}}'
-  
-  # If you want to patch while operator managed...
-  #oc get configmap cloud-controller-manager-images -n openshift-cloud-controller-manager-operator -o json | jq '.data["images.json"] |= fromjson | .data["images.json"].cloudControllerManagerAWS = "'$1'" | .data["images.json"] |= tojson' | kubectl apply -f -
+
+  echo "Patching ConfigMap with AWS CCM image: ${1}"
+  # Get current images.json, update only AWS image, patch back
+  oc get configmap cloud-controller-manager-images -n openshift-cloud-controller-manager-operator -o json | \
+    jq '.data["images.json"] |= (fromjson | .cloudControllerManagerAWS = "'${1}'" | tojson)' | \
+    oc apply -f -
+
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to patch ConfigMap"
+    return 1
+  fi
+
+  echo "Restarting CCM operator to pick up ConfigMap changes..."
+  oc rollout restart deployment/cluster-cloud-controller-manager-operator -n openshift-cloud-controller-manager-operator
+
+  echo "Waiting for operator to reconcile..."
+  sleep 5
+
+  echo "Successfully patched AWS CCM to use image: ${1}"
+  echo "Check deployment image with: oc get deployment -n openshift-cloud-controller-manager aws-cloud-controller-manager -o jsonpath='{.spec.template.spec.containers[0].image}'"
 }
 
 function oc_ccm_port_forward_dlv_aws {
@@ -1099,4 +1147,940 @@ EOF
 
 function oc_ccm_get_pods {
   oc get pods -n openshift-cloud-controller-manager
+}
+
+function oc_gwapi_create_http_demo() {
+  echo "=== Gateway API HTTP Demo Setup ==="
+  echo ""
+  
+  # Check if Gateway API CRDs are installed
+  echo "Checking for Gateway API CRDs..."
+  if ! oc get crd gatewayclasses.gateway.networking.k8s.io &>/dev/null; then
+    echo "ERROR: Gateway API CRDs not found!"
+    echo ""
+    echo "Install them with:"
+    echo "  oc apply -f pkg/manifests/assets/gateway-api/"
+    echo ""
+    echo "Or from upstream:"
+    echo "  oc apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml"
+    return 1
+  fi
+  echo "✓ Gateway API CRDs found"
+  echo ""
+  
+  # Check if GatewayClass exists
+  echo "Checking for GatewayClass..."
+  if ! oc get gatewayclass openshift-default &>/dev/null; then
+    echo "Creating GatewayClass 'openshift-default'..."
+    oc apply --validate=false -f - <<GWCLASS
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: openshift-default
+spec:
+  controllerName: openshift.io/gateway-controller/v1
+GWCLASS
+    echo "✓ GatewayClass created"
+    echo "  Waiting for istiod to be installed..."
+    sleep 5
+  else
+    echo "✓ GatewayClass 'openshift-default' already exists"
+  fi
+  echo ""
+  
+  # Create test namespace
+  echo "Creating test namespace and application..."
+  oc create namespace test-app --dry-run=client -o yaml | oc apply --validate=false -f -
+  
+  # Create echo server deployment and service
+  oc apply -f - <<DEMO
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-server
+  namespace: test-app
+  labels:
+    app: echo-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: echo-server
+  template:
+    metadata:
+      labels:
+        app: echo-server
+    spec:
+      containers:
+      - name: echo
+        image: docker.io/ealen/echo-server:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-server
+  namespace: test-app
+  labels:
+    app: echo-server
+spec:
+  selector:
+    app: echo-server
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+    name: http
+DEMO
+  echo "✓ Echo server created"
+  echo ""
+  
+  # Create Gateway
+  echo "Creating Gateway..."
+  local gateway_labels_yaml=""
+  if kubectl config current-context 2>/dev/null | grep -q "^kind-"; then
+    gateway_labels_yaml="  labels:
+    istio.io/rev: openshift-gateway"
+    echo "  (kind cluster detected: adding istio.io/rev: openshift-gateway label)"
+  fi
+  oc apply -f - <<GATEWAY
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: test-gateway
+  namespace: openshift-ingress
+${gateway_labels_yaml}
+spec:
+  gatewayClassName: openshift-default
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: All
+GATEWAY
+  echo "✓ Gateway created"
+  echo ""
+  
+  # Create HTTPRoute
+  echo "Creating HTTPRoute..."
+  oc apply --validate=false -f - <<ROUTE
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: echo-route
+  namespace: test-app
+spec:
+  parentRefs:
+  - name: test-gateway
+    namespace: openshift-ingress
+  hostnames:
+  - "echo.example.com"
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: echo-server
+      port: 80
+ROUTE
+  echo "✓ HTTPRoute created"
+  echo ""
+  
+  # Wait for Gateway to be ready
+  echo "Waiting for Gateway to be ready..."
+  for i in {1..30}; do
+    if oc get gateway -n openshift-ingress test-gateway -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2>/dev/null | grep -q "True"; then
+      echo "✓ Gateway is ready!"
+      break
+    fi
+    if [ $i -eq 30 ]; then
+      echo "⚠ Gateway not ready after 30 seconds, but continuing..."
+      echo "  Check status with: oc describe gateway -n openshift-ingress test-gateway"
+    fi
+    sleep 1
+  done
+  echo ""
+  
+  # Get Gateway service details
+  echo "Getting Gateway access details..."
+  sleep 2
+  
+  # Try LoadBalancer IP first (works with MetalLB on Kind)
+  GATEWAY_IP=$(oc get svc -n openshift-ingress -l gateway.networking.k8s.io/gateway-name=test-gateway -o jsonpath="{.items[0].status.loadBalancer.ingress[0].ip}" 2>/dev/null)
+  
+  if [ -n "$GATEWAY_IP" ]; then
+    # LoadBalancer IP available (MetalLB on Kind, or cloud LoadBalancer)
+    GATEWAY_ADDR="${GATEWAY_IP}:80"
+  else
+    # No LoadBalancer IP, try hostname
+    GATEWAY_HOSTNAME=$(oc get svc -n openshift-ingress -l gateway.networking.k8s.io/gateway-name=test-gateway -o jsonpath="{.items[0].status.loadBalancer.ingress[0].hostname}" 2>/dev/null)
+    if [ -n "$GATEWAY_HOSTNAME" ]; then
+      GATEWAY_ADDR="${GATEWAY_HOSTNAME}:80"
+    else
+      # Fall back to NodePort
+      GATEWAY_PORT=$(oc get svc -n openshift-ingress -l gateway.networking.k8s.io/gateway-name=test-gateway -o jsonpath="{.items[0].spec.ports[?(@.name==\"http\")].nodePort}" 2>/dev/null)
+      if [ -z "$GATEWAY_PORT" ]; then
+        echo "⚠ Could not determine Gateway address"
+        echo "  Check with: oc get svc -n openshift-ingress -l gateway.networking.k8s.io/gateway-name=test-gateway"
+        return 1
+      fi
+      GATEWAY_ADDR="127.0.0.1:${GATEWAY_PORT}"
+    fi
+  fi
+  echo "✓ Gateway accessible at: $GATEWAY_ADDR"
+  echo ""
+  
+  # Print test command
+  echo "=== Demo Ready! ==="
+  echo ""
+  echo "Test the application with:"
+  echo ""
+  echo "  curl -H \"Host: echo.example.com\" http://${GATEWAY_ADDR}/"
+  echo ""
+  echo "Or test different paths:"
+  echo "  curl -H \"Host: echo.example.com\" http://${GATEWAY_ADDR}/api/v1/status"
+  echo ""
+  echo "View resources:"
+  echo "  oc get gateway -n openshift-ingress test-gateway"
+  echo "  oc get httproute -n test-app echo-route"
+  echo "  oc get pods -n test-app"
+  echo "  oc get pods -n openshift-ingress -l gateway.networking.k8s.io/gateway-name=test-gateway"
+  echo ""
+  echo "Cleanup with:"
+  echo "  oc_gwapi_delete_http_demo"
+  echo ""
+}
+
+function oc_gwapi_delete_http_demo() {
+  echo "=== Cleaning up Gateway API HTTP Demo ==="
+  echo ""
+  
+  echo "Deleting HTTPRoute..."
+  oc delete httproute -n test-app echo-route --ignore-not-found=true
+  
+  echo "Deleting Gateway..."
+  oc delete gateway -n openshift-ingress test-gateway --ignore-not-found=true
+  
+  echo "Deleting test application..."
+  oc delete deployment,service -n test-app echo-server --ignore-not-found=true
+  
+  echo "Deleting test namespace..."
+  oc delete namespace test-app --ignore-not-found=true
+  
+  echo ""
+  echo "✓ Demo cleaned up!"
+  echo ""
+  echo "Note: GatewayClass 'openshift-default' was NOT deleted"
+  echo "To delete it (will remove istiod): oc delete gatewayclass openshift-default"
+  echo ""
+}
+
+function oc_gwapi_create_kind_cluster() {
+  local backend="${1:-cio}"
+  local script_path="${HOME}/src/github.com/gcs278/openshift-hacks/gwapi/install-gwapi-kind.sh"
+
+  if [ ! -f "${script_path}" ]; then
+    echo "ERROR: install-gwapi-kind.sh not found at ${script_path}"
+    return 1
+  fi
+
+  # Source the script to get the functions
+  source "${script_path}"
+
+  # Run the installation
+  install_gwapi_kind "${backend}"
+}
+
+function oc_gwapi_create_kind_cluster_cio_sail() {
+  local source="${1:-}"
+  local script_path="${HOME}/src/github.com/gcs278/openshift-hacks/gwapi/install-gwapi-kind.sh"
+
+  case "${source}" in
+    "current"|"main") ;;
+    *)
+      echo "ERROR: source is required"
+      echo "Usage: oc_gwapi_create_kind_cluster_cio_sail [current|main]"
+      echo "  current  Build sail-reconciler from current CIO branch working tree"
+      echo "  main     Build from origin/master via temp worktree (no branch change)"
+      return 1
+      ;;
+  esac
+
+  if [ ! -f "${script_path}" ]; then
+    echo "ERROR: install-gwapi-kind.sh not found at ${script_path}"
+    return 1
+  fi
+
+  source "${script_path}"
+
+  create_kind
+  deploy_crds_from_cio
+  deploy_metallb
+  run_sail_standalone "${source}"
+}
+
+function oc_gwapi_install_istio() {
+  local version="${1:-latest}"
+
+  echo "=== Installing Istio ==="
+
+  # Determine version
+  local tag=""
+  local istioctl_bin=""
+
+  if [ "${version}" = "latest" ]; then
+    echo "Fetching latest dev build tag..."
+    tag=$(curl -sL https://storage.googleapis.com/istio-build/dev/latest)
+    if [ -z "${tag}" ]; then
+      echo "ERROR: Failed to fetch latest Istio dev tag"
+      return 1
+    fi
+    echo "Latest dev tag: ${tag}"
+  else
+    tag="${version}"
+  fi
+
+  # Download istioctl if we don't have this version
+  local tarball="istioctl-${tag}-linux-amd64.tar.gz"
+  local download_dir="${HOME}/.local/bin"
+  mkdir -p "${download_dir}"
+
+  if [ -f "${download_dir}/istioctl-${tag}" ]; then
+    echo "istioctl ${tag} already downloaded"
+    istioctl_bin="${download_dir}/istioctl-${tag}"
+  else
+    echo "Downloading istioctl ${tag}..."
+    wget -q -O "/tmp/${tarball}" "https://storage.googleapis.com/istio-build/dev/${tag}/${tarball}"
+    if [ $? -ne 0 ]; then
+      echo "ERROR: Failed to download istioctl"
+      return 1
+    fi
+    tar -xzf "/tmp/${tarball}" -C "${download_dir}"
+    mv "${download_dir}/istioctl" "${download_dir}/istioctl-${tag}"
+    rm -f "/tmp/${tarball}"
+    istioctl_bin="${download_dir}/istioctl-${tag}"
+    echo "istioctl installed to ${istioctl_bin}"
+  fi
+
+  # Install Istio
+  echo "Installing Istio with minimal profile..."
+  "${istioctl_bin}" install \
+    --set profile=minimal \
+    --set values.pilot.env.PILOT_ENABLE_ALPHA_GATEWAY_API=true \
+    --skip-confirmation
+
+  if [ $? -ne 0 ]; then
+    echo "ERROR: Istio installation failed"
+    return 1
+  fi
+
+  echo ""
+  echo "=== Istio Installed ==="
+  echo ""
+  "${istioctl_bin}" version
+  echo ""
+  echo "Gateway API support is enabled (PILOT_ENABLE_ALPHA_GATEWAY_API=true)"
+  echo ""
+  echo "Create a Gateway:"
+  echo '  kubectl apply -f - <<EOF'
+  echo '  apiVersion: gateway.networking.k8s.io/v1'
+  echo '  kind: Gateway'
+  echo '  metadata:'
+  echo '    name: my-gateway'
+  echo '  spec:'
+  echo '    gatewayClassName: istio'
+  echo '    listeners:'
+  echo '      - name: http'
+  echo '        port: 80'
+  echo '        protocol: HTTP'
+  echo '  EOF'
+}
+
+function oc_ossm_install_sail_operator() {
+  local version="${1:-1.27.3}"
+  local namespace="openshift-operators"
+
+  echo "=== Installing Sail Operator ==="
+  echo ""
+
+  # Add helm repo if not already added
+  echo "Adding sail-operator helm repository..."
+  if helm repo list 2>/dev/null | grep -q "^sail-operator"; then
+    echo "✓ Helm repo already added, updating..."
+    helm repo update sail-operator
+  else
+    helm repo add sail-operator https://istio-ecosystem.github.io/sail-operator
+    if [[ $? -ne 0 ]]; then
+      echo "ERROR: Failed to add sail-operator helm repository"
+      return 1
+    fi
+    echo "✓ Helm repo added"
+    helm repo update sail-operator
+  fi
+  echo ""
+
+  # Install sail operator via helm
+  echo "Installing sail-operator version ${version}..."
+  helm install sail-operator sail-operator/sail-operator \
+    --version ${version} \
+    --create-namespace \
+    --namespace ${namespace}
+
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to install sail-operator"
+    return 1
+  fi
+  echo "✓ Sail operator installed"
+  echo ""
+
+  # Wait for operator to be ready
+  echo "Waiting for sail operator to be ready..."
+  oc wait --for=condition=available --timeout=120s deployment/sail-operator -n ${namespace}
+  if [[ $? -ne 0 ]]; then
+    echo "⚠ Operator deployment did not become available in time"
+    echo "  Check status with: oc get pods -n ${namespace}"
+  else
+    echo "✓ Sail operator is ready"
+  fi
+  echo ""
+
+  # Print summary
+  echo "=== Installation Complete! ==="
+  echo ""
+  echo "Sail operator version ${version} is running in namespace: ${namespace}"
+  echo ""
+  echo "View operator status:"
+  echo "  oc get pods -n ${namespace}"
+  echo "  oc logs -n ${namespace} -l app.kubernetes.io/name=sail-operator"
+  echo ""
+}
+
+function oc_ossm_uninstall_sail_operator() {
+  local namespace="openshift-operators"
+
+  echo "=== Uninstalling Sail Operator ==="
+  echo ""
+
+  echo "Removing Istio control planes..."
+  oc delete istios.sailoperator.io --all --all-namespaces --wait=true 2>/dev/null || echo "No Istio resources found"
+
+  echo "Uninstalling sail operator helm release..."
+  helm uninstall sail-operator -n ${namespace}
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to uninstall sail-operator helm release"
+    return 1
+  fi
+
+  echo ""
+  echo "✓ Sail operator uninstalled"
+  echo ""
+}
+
+function oc_ossm_uninstall_ossm() {
+  oc delete csv,sub,installplan -n openshift-operators -l operators.coreos.com/servicemeshoperator3.openshift-operators=""
+}
+
+function oc_ossm_get_sail_operator() {
+  local namespace="openshift-operators"
+
+  oc get -n ${namespace} pods
+}
+
+function oc_ossm_scale_sail_operator() {
+  local namespace="openshift-operators"
+
+  if [[ "$1" == "" ]]; then
+    echo "ERROR: You need to provide replicas count"
+    return 1
+  fi
+
+  oc scale --replicas=$1 -n ${namespace} deployment/servicemesh-operator3
+}
+
+function oc_compare_deployment_revisions() {
+  local deployment="$2"
+  local namespace="$1"
+  local rev1="$3"
+  local rev2="$4"
+
+  if [[ "$deployment" == "" ]]; then
+    echo "ERROR: You need to provide a deployment name"
+    echo "Usage: oc_compare_deployment_revisions <deployment> [namespace] [rev1] [rev2]"
+    echo "  If rev1/rev2 not specified, compares last two revisions"
+    return 1
+  fi
+
+  if [[ "$namespace" == "" ]]; then
+    namespace="default"
+  fi
+
+  # Show rollout history first
+  echo "=== Rollout History for deployment/${deployment} in namespace ${namespace} ==="
+  oc rollout history deployment/${deployment} -n ${namespace} | sed '/^$/d'
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to get rollout history"
+    return 1
+  fi
+  echo ""
+
+  # Determine which revisions to compare
+  if [[ "$rev1" == "" || "$rev2" == "" ]]; then
+    # Get the latest revision number
+    latest_rev=$(oc rollout history deployment/${deployment} -n ${namespace} | sed '/^$/d' | tail -n 1 | awk '{print $1}')
+    if [[ "$latest_rev" == "" || "$latest_rev" == "REVISION" ]]; then
+      echo "ERROR: Could not determine latest revision"
+      return 1
+    fi
+
+    if [[ "$rev2" == "" ]]; then
+      rev2=$latest_rev
+    fi
+
+    if [[ "$rev1" == "" ]]; then
+      rev1=$((rev2 - 1))
+      if [[ $rev1 -lt 1 ]]; then
+        echo "ERROR: No previous revision to compare (only one revision exists)"
+        return 1
+      fi
+    fi
+  fi
+
+  echo "=== Comparing revision ${rev1} to revision ${rev2} ==="
+  echo ""
+
+  # Create temp files
+  local tmpdir=$(mktemp -d)
+  local file1="${tmpdir}/rev${rev1}.txt"
+  local file2="${tmpdir}/rev${rev2}.txt"
+
+  # Get revision details
+  oc rollout history deployment/${deployment} -n ${namespace} --revision=${rev1} > ${file1}
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to get revision ${rev1}"
+    rm -rf ${tmpdir}
+    return 1
+  fi
+
+  oc rollout history deployment/${deployment} -n ${namespace} --revision=${rev2} > ${file2}
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to get revision ${rev2}"
+    rm -rf ${tmpdir}
+    return 1
+  fi
+
+  # Show diff
+  diff -u ${file1} ${file2}
+
+  # Cleanup
+  rm -rf ${tmpdir}
+}
+
+function bug_triage() {
+  ~/src/github.com/gcs278/openshift-hacks/scripts/bug-triage-gwapi.sh "$@"
+}
+
+function ci_credentials_help() {
+  cat <<'EOF'
+ERROR: You are not logged into registry.ci.openshift.org. You must:
+
+    1. Visit https://console.redhat.com/openshift/install/pull-secret and download pull-secret
+    2. mv ~/Downloads/pull-secret.txt ~/.secrets/pull-secret.txt
+    3. Visit https://oauth-openshift.apps.ci.l2s4.p1.openshiftapps.com/oauth/token/request
+    4. Log in -> Display Token -> unset KUBECONFIG -> Use login command
+    5. oc registry login --to=/home/$USER/.secrets/pull-secret.txt
+    6. Test via:
+       podman login --authfile ~/.secrets/pull-secret.txt registry.ci.openshift.org
+EOF
+}
+
+function ci_credentials_setup() {
+  echo "=== CI Registry Credentials Setup ==="
+  echo ""
+
+  mkdir -p /home/$USER/.secrets
+  echo "✓ Created /home/$USER/.secrets directory"
+  echo ""
+
+  echo "Step 1: Downloading pull-secret..."
+  echo "Opening https://console.redhat.com/openshift/install/pull-secret"
+  xdg-open "https://console.redhat.com/openshift/install/pull-secret" 2>/dev/null || echo "Please visit: https://console.redhat.com/openshift/install/pull-secret"
+  echo ""
+
+  read -p "Press Enter after downloading pull-secret from the browser..."
+
+  local pull_secret_file=$(ls -t /home/$USER/Downloads/pull-secret* 2>/dev/null | head -1)
+  if [[ -z "$pull_secret_file" ]]; then
+    echo "ERROR: Could not find pull-secret file in /home/$USER/Downloads"
+    return 1
+  fi
+
+  mv "$pull_secret_file" /home/$USER/.secrets/pull-secret.txt
+  echo "✓ Moved pull-secret to /home/$USER/.secrets/pull-secret.txt"
+  echo ""
+
+  echo "Step 2: Getting API token..."
+  echo "Opening https://oauth-openshift.apps.ci.l2s4.p1.openshiftapps.com/oauth/token/request"
+  xdg-open "https://oauth-openshift.apps.ci.l2s4.p1.openshiftapps.com/oauth/token/request" 2>/dev/null || echo "Please visit: https://oauth-openshift.apps.ci.l2s4.p1.openshiftapps.com/oauth/token/request"
+  echo ""
+  echo "In the browser:"
+  echo "  1. Log in with your Red Hat account"
+  echo "  2. Click 'Display Token'"
+  echo "  3. Copy the 'oc login' command (starts with: oc login --token=...)"
+  echo ""
+
+  read -p "Paste the 'oc login' command here and press Enter: " oc_login_cmd
+
+  if [[ -z "$oc_login_cmd" ]]; then
+    echo "ERROR: No login command provided"
+    return 1
+  fi
+
+  echo "Unsetting KUBECONFIG and executing login command..."
+  unset KUBECONFIG
+  eval "$oc_login_cmd"
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to log in"
+    return 1
+  fi
+  echo "✓ Logged in to CI cluster"
+  echo ""
+
+  echo "Step 3: Adding CI registry credentials to pull-secret..."
+  oc registry login --to=/home/$USER/.secrets/pull-secret.txt
+  if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to add registry credentials"
+    return 1
+  fi
+  echo "✓ Added CI registry credentials"
+  echo ""
+
+  echo "Step 4: Verifying credentials..."
+  if [[ -s /home/$USER/.secrets/pull-secret.txt ]]; then
+    echo "✓ Pull-secret file exists and has content"
+  else
+    echo "⚠ Pull-secret file appears empty"
+  fi
+  echo ""
+
+  echo "=== Setup Complete! ==="
+  echo ""
+  echo "Your pull-secret is stored at: /home/$USER/.secrets/pull-secret.txt"
+  echo "You can now use it with:"
+  echo "  REGISTRY_AUTH_FILE=/home/$USER/.secrets/pull-secret.txt oc adm release info ..."
+  echo "  podman pull --authfile /home/$USER/.secrets/pull-secret.txt registry.ci.openshift.org/..."
+  echo ""
+}
+
+# zstream_for_pr: find the first shipped OpenShift z-stream release containing a
+# GitHub PR. Uses the release controller's per-release delta changelogs
+# (https://openshift-release.apps.ci.l2s4.p1.openshiftapps.com), which list the
+# PRs included in each payload, so "first release whose changelog mentions the
+# PR" == "first shipped release containing it".
+#
+# Usage:
+#   zstream-for-pr <PR>              PR number, URL, or owner/repo#N
+#   zstream-for-pr <PR> -r OWNER/REPO
+#   zstream-for-pr <PR> -a           also list every later release containing it
+#   zstream-for-pr <PR> --advisory   also list the RHSA/RHBA errata for the release
+#   zstream-for-pr <PR> -j           JSON output
+#   zstream-for-pr <PR> --refresh    bypass the tags cache (release payloads are
+#                                    immutable and cached forever)
+#
+# If the PR is not in a shipped release yet, the first nightly containing it is
+# reported automatically. If the PR merged between the last RC and GA, the GA
+# payload itself is checked via "oc adm release info" (GA changelogs are empty).
+alias zstream-for-pr="zstream_for_pr"
+function zstream_for_pr() {
+  local RC="https://amd64.ocp.releases.ci.openshift.org"
+  local ERRATA_SEARCH="https://access.redhat.com/hydra/rest/search/kcs"
+  local CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/ocp-zstream"
+  local TAGS_TTL_MIN=15
+  local NIGHTLY_SCAN_CAP=30
+  local repo="" ref="" opt_all=0 opt_json=0 opt_refresh=0 opt_advisory=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -r|--repo)   repo="$2"; shift 2 ;;
+      -a|--all)    opt_all=1; shift ;;
+      -j|--json)   opt_json=1; shift ;;
+      --advisory)  opt_advisory=1; shift ;;
+      --refresh)   opt_refresh=1; shift ;;
+      -h|--help)   grep '^#' "${BASH_SOURCE[0]}" | sed -n '/zstream_for_pr:/,/alias zstream-for-pr/p' | sed 's/^# \{0,1\}//'; return 0 ;;
+      *)           if [[ -z "$ref" ]]; then ref="$1"; shift; else echo "ERROR: unexpected argument: $1"; return 1; fi ;;
+    esac
+  done
+  if [[ -z "$ref" ]]; then
+    echo "ERROR: usage: zstream-for-pr <PR> [-r OWNER/REPO] [-a] [--advisory] [-j] [--refresh]"
+    return 1
+  fi
+
+  # ---- resolve repo + PR number -------------------------------------------
+  local num=""
+  if [[ "$ref" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+)$ ]]; then
+    repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; num="${BASH_REMATCH[3]}"
+  elif [[ "$ref" =~ ^([^/]+/[^/]+)#([0-9]+)$ ]]; then
+    repo="${BASH_REMATCH[1]}"; num="${BASH_REMATCH[2]}"
+  elif [[ "$ref" =~ ^[0-9]+$ ]]; then
+    num="$ref"
+  else
+    echo "ERROR: cannot parse PR reference: $ref"; return 1
+  fi
+  if [[ -z "$repo" ]]; then
+    repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || {
+      echo "ERROR: no repo given and cwd is not a GitHub repo; pass -r OWNER/REPO"; return 1; }
+  fi
+
+  local meta merged sha base state
+  meta=$(gh pr view "$num" --repo "$repo" --json state,baseRefName,mergedAt,mergeCommit 2>/dev/null) || {
+    echo "ERROR: PR not found: $repo#$num"; return 1; }
+  state=$(jq -r .state <<<"$meta")
+  if [[ "$state" != "MERGED" ]]; then
+    echo "ERROR: $repo#$num is $state, not MERGED"; return 1
+  fi
+  merged=$(jq -r .mergedAt <<<"$meta")
+  sha=$(jq -r .mergeCommit.oid <<<"$meta")
+  base=$(jq -r .baseRefName <<<"$meta")
+
+  if [[ ! "$base" =~ ^release-([0-9]+)\.([0-9]+)$ ]]; then
+    echo "ERROR: base branch '$base' does not map to a z-stream (main ships in the next minor, not a z-stream)"
+    return 1
+  fi
+  local X=${BASH_REMATCH[1]} Y=${BASH_REMATCH[2]}
+  local stream="${X}-stable" ga="${X}.${Y}.0" nstream="${X}.${Y}.0-0.nightly"
+  local prefix_re="^${X}\\.${Y}\\.[0-9]+$"
+  local ghp="https://github.com/${repo}"
+
+  # ---- caching helpers -----------------------------------------------------
+  # __zstream_fetch <url> <cachefile> [ttl_minutes]: prints body from cache or
+  # fetches it. Release payloads are immutable (ttl 0 = keep forever); the tags
+  # listings grow over time and use a TTL. Safe to run concurrently.
+  __zstream_fetch() {
+    local url="$1" file="$2" ttl="${3:-0}" stale=0 t
+    if [[ -s "$file" ]]; then
+      if [[ "$ttl" -gt 0 ]]; then
+        [[ -n "$(find "$file" -mmin +"$ttl" 2>/dev/null)" ]] && stale=1
+      fi
+      if [[ "$stale" -eq 0 && "$opt_refresh" -eq 0 ]]; then cat "$file"; return 0; fi
+    fi
+    mkdir -p "$(dirname "$file")"
+    t=$(mktemp)
+    if ! curl -sf --max-time 60 "$url" -o "$t"; then
+      rm -f "$t"; echo "ERROR: failed to fetch $url" >&2; return 1
+    fi
+    mv "$t" "$file"
+    cat "$file"
+  }
+  __zstream_release() { # <version> -> release JSON (cached forever)
+    __zstream_fetch "$RC/api/v1/releasestream/$stream/release/$1" "$CACHE/$stream/$1.json"
+  }
+  __zstream_nightly() { # <nightly-name> -> release JSON (cached forever)
+    __zstream_fetch "$RC/api/v1/releasestream/$nstream/release/$1" "$CACHE/$nstream/$1.json"
+  }
+  __zstream_created() { # <version> -> payload creation timestamp
+    __zstream_release "$1" | jq -r '.changeLogJson.to.created // empty'
+  }
+  # __zstream_hit <release-json>: prints "HIT <repo-head-sha>" if the release's
+  # delta changelog mentions our PR (by pull number, merge commit in an updated
+  # image path, or merge commit in a rebuilt image).
+  __zscan_hitjq='
+    ( [ (.changeLogJson.updatedImages // [])[] | select(.path|startswith($p))
+        | (.commits // [])[] | select(.pullID == $n) ] | length > 0 ) as $byid
+    | ( [ (.changeLogJson.updatedImages // [])[] | select(.path == ($p + "/tree/" + $sha)) ] | length > 0 ) as $byhead
+    | ( [ (.changeLogJson.rebuiltImages // [])[] | select(.path|startswith($p))
+        | select(.commit == $sha) ] | length > 0 ) as $byrebuild
+    | ( [ (.changeLogJson.updatedImages // [])[] | select(.path|startswith($p)) | .path
+        | if test("/tree/") then sub(".*\/tree\/";"") else empty end ]
+      + [ (.changeLogJson.rebuiltImages // [])[] | select(.path|startswith($p)) | .commit ] ) as $heads
+    | if ($byid or $byhead or $byrebuild) then "HIT " + ($heads[0] // "") else "" end'
+  __zstream_hit() { # <release-json> on stdin
+    jq -r --arg p "$ghp" --argjson n "$num" --arg sha "$sha" "$__zscan_hitjq"
+  }
+  # __zstream_comphead <release-json> on stdin: repo component HEAD in this
+  # release's changelog (empty if the component was not touched).
+  __zstream_comphead() {
+    jq -r --arg p "$ghp" '
+      ( [ (.changeLogJson.updatedImages // [])[] | select(.path|startswith($p)) | .path
+          | if test("/tree/") then sub(".*\/tree\/";"") else empty end ]
+        + [ (.changeLogJson.rebuiltImages // [])[] | select(.path|startswith($p)) | .commit ] )
+      | .[0] // ""'
+  }
+  __zstream_ancestor_ok() { # <merge-sha> <head-sha>: is merge an ancestor of head?
+    [[ -z "$2" ]] && return 0
+    [[ "$1" == "$2" ]] && return 0
+    local st
+    st=$(gh api "repos/${repo}/compare/$1...$2" --jq .status 2>/dev/null) || return 1
+    [[ "$st" == "ahead" || "$st" == "identical" ]]
+  }
+
+  # ---- candidate z-stream versions ----------------------------------------
+  local tags_json
+  tags_json=$(__zstream_fetch "$RC/api/v1/releasestream/$stream/tags" "$CACHE/$stream.tags.json" "$TAGS_TTL_MIN") || return 1
+  local vers=()
+  mapfile -t vers < <(jq -r '.tags[] | select(.phase=="Accepted") | .name' <<<"$tags_json" \
+    | grep -E "$prefix_re" | sort -V)
+  if [[ ${#vers[@]} -eq 0 ]]; then
+    echo "ERROR: no accepted ${X}.${Y}.z releases found in stream $stream"; return 1
+  fi
+
+  # ---- binary search: first release created on/after the merge -------------
+  # Payload creation times are monotonic with sort -V within a series, and a
+  # payload assembled before the merge cannot contain it.
+  local lo=0 hi=${#vers[@]} mid c start
+  while (( lo < hi )); do
+    mid=$(( (lo + hi) / 2 ))
+    c=$(__zstream_created "${vers[$mid]}")
+    if [[ -n "$c" && ! "$c" < "$merged" ]]; then hi=$mid; else lo=$((mid+1)); fi
+  done
+  start=$lo
+
+  # ---- scan forward for the first release whose changelog mentions the PR ---
+  local found="" found_created="" found_head="" i out head
+  for (( i=start; i<${#vers[@]}; i++ )); do
+    out=$(__zstream_release "${vers[$i]}" | __zstream_hit)
+    [[ "$out" == HIT\ * ]] || continue
+    head=${out#HIT }
+    if __zstream_ancestor_ok "$sha" "$head"; then
+      found="${vers[$i]}"; found_created=$(__zstream_created "$found"); found_head="$head"
+      break
+    fi
+  done
+
+  # ---- GA fallback: changelogs are empty for GA (X.Y.0) payloads, so a PR ---
+  # merged between the last RC and GA is invisible to the scan above.
+  if [[ -z "$found" ]]; then
+    local ga_created
+    ga_created=$(__zstream_created "$ga")
+    if [[ -n "$ga_created" && "$merged" < "$ga_created" ]]; then
+      if command -v oc >/dev/null 2>&1; then
+        head=$(oc adm release info --commits "quay.io/openshift-release-dev/ocp-release:${ga}-x86_64" 2>/dev/null \
+          | awk -v u="$ghp" '$2==u {print $3}')
+        if [[ -n "$head" ]] && __zstream_ancestor_ok "$sha" "$head"; then
+          found="$ga"; found_created="$ga_created"; found_head="$head"
+        fi
+      else
+        echo "WARN: 'oc' not available; cannot check whether $ga (GA) contains this PR" >&2
+      fi
+    fi
+  fi
+
+  # ---- nightly fallback (automatic) ----------------------------------------
+  # Nightly phases include Rejected; a rejected nightly still shows the PR
+  # entered the stream, so report the earliest containing nightly of any phase
+  # plus the earliest non-rejected one when they differ.
+  local nightly="" nightly_phase="" nightly_ok=""
+  if [[ -z "$found" ]]; then
+    local merged_stamp ntags_json nvers=()
+    declare -A nphase=()
+    merged_stamp=$(date -u -d "$merged" +%Y-%m-%d-%H%M%S 2>/dev/null)
+    if ntags_json=$(__zstream_fetch "$RC/api/v1/releasestream/$nstream/tags" "$CACHE/$nstream.tags.json" "$TAGS_TTL_MIN"); then
+      while read -r nm ph; do nphase["$nm"]="$ph"; done < <(jq -r '.tags[] | "\(.name)\t\(.phase)"' <<<"$ntags_json")
+      mapfile -t nvers < <(jq -r '.tags[].name' <<<"$ntags_json" \
+        | while read -r nm; do st=${nm#"$nstream"-}; [[ "$st" > "$merged_stamp" ]] && echo "$nm"; done \
+        | sort | head -"$NIGHTLY_SCAN_CAP")
+      for nm in "${nvers[@]}"; do
+        out=$(__zstream_nightly "$nm" | __zstream_hit)
+        if [[ "$out" == HIT\ * ]]; then
+          head=${out#HIT }
+          if __zstream_ancestor_ok "$sha" "$head"; then
+            if [[ -z "$nightly" ]]; then nightly="$nm"; nightly_phase="${nphase[$nm]:-unknown}"; fi
+            if [[ "${nphase[$nm]}" != "Rejected" ]]; then nightly_ok="$nm"; break; fi
+          fi
+        fi
+      done
+    fi
+  fi
+
+  # ---- --all: every later release containing the PR -------------------------
+  # A release contains the PR if the repo component HEAD in that release is a
+  # descendant of the merge commit. When a release's changelog does not touch
+  # the component, the HEAD (and containment) carries over from the previous
+  # release.
+  local containing=() reverted_at=""
+  if [[ -n "$found" && "$opt_all" -eq 1 ]]; then
+    local j newhead carry="$found_head" fidx=-1 running=0
+    for (( j=0; j<${#vers[@]}; j++ )); do
+      [[ "${vers[$j]}" == "$found" ]] && fidx=$j
+    done
+    # Prefetch the remaining release JSONs in batches of 8 so a cold --all run
+    # does not serialize dozens of network fetches.
+    for (( j=fidx+1; j<${#vers[@]}; j++ )); do
+      if [[ ! -s "$CACHE/$stream/${vers[$j]}.json" ]]; then
+        __zstream_release "${vers[$j]}" >/dev/null 2>&1 &
+        running=$((running+1))
+        if (( running >= 8 )); then wait; running=0; fi
+      fi
+    done
+    wait
+    for (( j=fidx+1; j<${#vers[@]}; j++ )); do
+      newhead=$(__zstream_release "${vers[$j]}" | __zstream_comphead)
+      if [[ -n "$newhead" && "$newhead" != "$carry" ]]; then
+        if ! __zstream_ancestor_ok "$sha" "$newhead"; then
+          reverted_at="${vers[$j]}"; break
+        fi
+        carry="$newhead"
+      fi
+      containing+=("${vers[$j]}")
+    done
+  fi
+
+  # ---- advisories -----------------------------------------------------------
+  local advisories=()
+  if [[ -n "$found" && "$opt_advisory" -eq 1 ]]; then
+    mapfile -t advisories < <(curl -sf --max-time 30 \
+      "${ERRATA_SEARCH}?q=%22OpenShift%20Container%20Platform%20${found}%22&format=json" \
+      | jq -r --arg v "$found" '.response.docs[]
+          | select((.id // "") | test("^RH[SEB]A-")) | select((.title // "") | contains($v))
+          | "\(.id)\t\(.title)"')
+  fi
+
+  # ---- output ---------------------------------------------------------------
+  if [[ "$opt_json" -eq 1 ]]; then
+    jq -n --arg repo "$repo" --argjson num "$num" --arg merged "$merged" --arg base "$base" \
+          --arg found "$found" --arg created "$found_created" \
+          --arg nightly "$nightly" --arg nightly_phase "$nightly_phase" --arg nightly_ok "$nightly_ok" \
+          --argjson containing "$(printf '%s\n' "${containing[@]:-}" | jq -R . | jq -s 'map(select(length>0))')" \
+          --argjson advisories "$(printf '%s\n' "${advisories[@]:-}" | jq -R . | jq -s 'map(select(length>0))')" \
+      '{repo:$repo, pr:$num, mergedAt:$merged, base:$base,
+        firstShipped:(if $found=="" then null else $found end),
+        payloadCreated:(if $created=="" then null else $created end),
+        nightly:(if $nightly=="" then null else $nightly end),
+        nightlyPhase:(if $nightly=="" then null else $nightly_phase end),
+        firstAcceptedNightly:(if $nightly_ok=="" then null else $nightly_ok end),
+        containing:$containing, advisories:$advisories}'
+    return 0
+  fi
+  echo "${repo}#${num}  merged ${merged%T*} (${sha:0:9})  base ${base}"
+  if [[ -n "$found" ]]; then
+    echo "First shipped in: ${found}  (payload created ${found_created%T*})"
+    if [[ "$opt_all" -eq 1 ]]; then
+      if [[ -n "$reverted_at" ]]; then
+        echo "Contained in: $(IFS=', '; echo "${containing[*]}") — no longer present as of ${reverted_at}"
+      else
+        echo "Contained in: $(IFS=', '; echo "${containing[*]}")"
+      fi
+    fi
+    if [[ "$opt_advisory" -eq 1 ]]; then
+      echo "Advisories for ${found}:"
+      for a in "${advisories[@]}"; do
+        echo "  ${a%%$'\t'*}  ${a#*$'\t'}"
+        echo "    https://access.redhat.com/errata/${a%%$'\t'*}"
+      done
+    fi
+  elif [[ -n "$nightly" ]]; then
+    echo "Not yet in a shipped ${X}.${Y}.z release."
+    echo "First nightly containing it: ${nightly} (phase: ${nightly_phase})"
+    if [[ -n "$nightly_ok" && "$nightly_ok" != "$nightly" ]]; then
+      echo "First accepted nightly containing it: ${nightly_ok}"
+    fi
+  else
+    echo "Not in any shipped ${X}.${Y}.z release, and no nightly within the last ${NIGHTLY_SCAN_CAP} contains it."
+    echo "(The PR may have been reverted, or no nightly has been built since the merge.)"
+  fi
 }
